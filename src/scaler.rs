@@ -40,9 +40,9 @@ use crate::plan::{
 use crate::threading_policy::ThreadingPolicy;
 use crate::validation::PicScaleError;
 use crate::{
-    CbCr8ImageStore, CbCr16ImageStore, CbCrF32ImageStore, Planar8ImageStore, Planar16ImageStore,
-    PlanarF32ImageStore, ResamplingFunction, ResamplingPlan, Rgb8ImageStore, Rgb16ImageStore,
-    RgbF32ImageStore, Rgba8ImageStore, Rgba16ImageStore, RgbaF32ImageStore,
+    CbCr8ImageStore, CbCr16ImageStore, CbCrF32ImageStore, MinificationKernel, Planar8ImageStore,
+    Planar16ImageStore, PlanarF32ImageStore, ResamplingFunction, ResamplingPlan, Rgb8ImageStore,
+    Rgb16ImageStore, RgbF32ImageStore, Rgba8ImageStore, Rgba16ImageStore, RgbaF32ImageStore,
 };
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -56,6 +56,7 @@ pub struct Scaler {
     pub workload_strategy: WorkloadStrategy,
     pub(crate) multi_step_upscaling: bool,
     pub(crate) supersampling: bool,
+    pub(crate) minification_kernel: Option<MinificationKernel>,
 }
 
 /// Defines execution hint about preferred strategy
@@ -80,7 +81,19 @@ impl Scaler {
             workload_strategy: WorkloadStrategy::default(),
             multi_step_upscaling: false,
             supersampling: false,
+            minification_kernel: None,
         }
+    }
+
+    /// Sets a kernel that replaces the filter's widened kernel on an axis
+    /// that minifies.
+    ///
+    /// An axis that magnifies or keeps its size uses the filter of this
+    /// [Scaler]. `None`, the default, uses the filter on every axis. Has no
+    /// effect on [`ResamplingFunction::Nearest`].
+    pub fn set_minification_kernel(&mut self, kernel: Option<MinificationKernel>) -> Self {
+        self.minification_kernel = kernel;
+        *self
     }
 
     /// Sets preferred workload strategy
@@ -172,8 +185,12 @@ impl Scaler {
         };
 
         let vertical_plan = if should_do_vertical {
-            let vertical_filters =
-                T::make_weights(self.function, source_size.height, destination_size.height)?;
+            let vertical_filters = T::make_weights(
+                self.function,
+                self.minification_kernel,
+                source_size.height,
+                destination_size.height,
+            )?;
             Some(ImageStore::<T, N>::vertical_plan(
                 vertical_filters,
                 self.threading_policy,
@@ -184,8 +201,12 @@ impl Scaler {
         };
 
         let horizontal_plan = if should_do_horizontal {
-            let horizontal_filters =
-                T::make_weights(self.function, source_size.width, destination_size.width)?;
+            let horizontal_filters = T::make_weights(
+                self.function,
+                self.minification_kernel,
+                source_size.width,
+                destination_size.width,
+            )?;
             Some(ImageStore::<T, N>::horizontal_plan(
                 horizontal_filters,
                 self.threading_policy,
@@ -875,6 +896,7 @@ impl Scaler {
                 let vertical_plan = if should_do_vertical {
                     let vertical_filters = u8::make_weights(
                         self.function,
+                        self.minification_kernel,
                         source_size.height,
                         destination_size.height,
                     )?;
@@ -902,8 +924,12 @@ impl Scaler {
                 };
 
                 let horizontal_plan = if should_do_horizontal {
-                    let horizontal_filters =
-                        u8::make_weights(self.function, source_size.width, destination_size.width)?;
+                    let horizontal_filters = u8::make_weights(
+                        self.function,
+                        self.minification_kernel,
+                        source_size.width,
+                        destination_size.width,
+                    )?;
                     Some(Arc::new(HorizontalFiltering {
                         filter_row: match ar30_type {
                             Rgb30::Ar30 => {

@@ -206,6 +206,20 @@ impl<T> ResamplingWindow<T> {
     }
 }
 
+/// A kernel that replaces the widened kernel of the [ResamplingFunction] on an
+/// axis that minifies (source size above destination size).
+///
+/// An axis that magnifies, or keeps its size, uses the [ResamplingFunction].
+/// The weights of a destination pixel are divided by their sum, so the kernel
+/// needs no normalisation.
+#[derive(Debug, Copy, Clone)]
+pub struct MinificationKernel {
+    /// Kernel value at a distance in destination pixels, zero or more.
+    pub kernel: fn(f32) -> f32,
+    /// Half-width of the kernel in destination pixels.
+    pub support: f32,
+}
+
 /// Resampling filter representation
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct ResamplingFilter<T> {
@@ -218,6 +232,12 @@ pub(crate) struct ResamplingFilter<T> {
 }
 
 impl<T> ResamplingFilter<T> {
+    /// A filter with the half-width of a [MinificationKernel]; `kernel` is a
+    /// placeholder that the weight generator does not call.
+    pub(crate) fn new_minification(kernel: fn(T) -> T, support: f32) -> ResamplingFilter<T> {
+        ResamplingFilter::new(kernel, support, false)
+    }
+
     fn new(kernel: fn(T) -> T, min_kernel_size: f32, is_ewa: bool) -> ResamplingFilter<T> {
         ResamplingFilter {
             kernel,

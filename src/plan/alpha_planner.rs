@@ -128,6 +128,7 @@ impl AlphaPlanner {
             workload_strategy: scaler.workload_strategy,
             multi_step_upscaling: false,
             supersampling: false,
+            minification_kernel: None,
         };
 
         let pre_plan = Self::build_pre_pass_plan::<T, W, N>(
@@ -366,8 +367,12 @@ impl AlphaPlanner {
         };
 
         let vertical_plan = if should_do_vertical {
-            let vertical_filters =
-                T::make_weights(scaler.function, source_size.height, destination_size.height)?;
+            let vertical_filters = T::make_weights(
+                scaler.function,
+                scaler.minification_kernel,
+                source_size.height,
+                destination_size.height,
+            )?;
             Some(ImageStore::<T, N>::vertical_plan(
                 vertical_filters,
                 scaler.threading_policy,
@@ -378,8 +383,12 @@ impl AlphaPlanner {
         };
 
         let horizontal_plan = if should_do_horizontal {
-            let horizontal_filters =
-                T::make_weights(scaler.function, source_size.width, destination_size.width)?;
+            let horizontal_filters = T::make_weights(
+                scaler.function,
+                scaler.minification_kernel,
+                source_size.width,
+                destination_size.width,
+            )?;
             Some(ImageStore::<T, N>::horizontal_plan(
                 horizontal_filters,
                 scaler.threading_policy,

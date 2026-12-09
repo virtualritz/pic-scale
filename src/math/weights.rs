@@ -27,18 +27,21 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::filter_weights::{FilterBounds, FilterWeights};
+use crate::math::bilinear::bilinear;
 use crate::math::gaussian::Exponential;
 use crate::math::kaiser::BesselI0;
 use crate::math::sinc::{Sinc, Trigonometry};
 use crate::math::{ConstPI, ConstSqrt2, Jinc};
+use crate::sampler::ResamplingFilter;
 use crate::validation::try_vec;
-use crate::{PicScaleError, ResamplingFunction};
+use crate::{MinificationKernel, PicScaleError, ResamplingFunction};
 use num_traits::{AsPrimitive, Float, MulAdd, Signed};
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 
 pub(crate) trait WeightsGenerator<R> {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<R>, PicScaleError>;
@@ -47,50 +50,55 @@ pub(crate) trait WeightsGenerator<R> {
 impl WeightsGenerator<f32> for u8 {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<f32>, PicScaleError> {
-        generate_weights::<f32, f64>(function, in_size, out_size)
+        generate_weights::<f32, f64>(function, minification, in_size, out_size)
     }
 }
 
 impl WeightsGenerator<f32> for u16 {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<f32>, PicScaleError> {
-        generate_weights::<f32, f64>(function, in_size, out_size)
+        generate_weights::<f32, f64>(function, minification, in_size, out_size)
     }
 }
 
 impl WeightsGenerator<f32> for i16 {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<f32>, PicScaleError> {
-        generate_weights::<f32, f64>(function, in_size, out_size)
+        generate_weights::<f32, f64>(function, minification, in_size, out_size)
     }
 }
 
 impl WeightsGenerator<f32> for f32 {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<f32>, PicScaleError> {
-        generate_weights::<f32, f64>(function, in_size, out_size)
+        generate_weights::<f32, f64>(function, minification, in_size, out_size)
     }
 }
 
 impl WeightsGenerator<f64> for f32 {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<f64>, PicScaleError> {
-        generate_weights::<f64, DoubleDouble>(function, in_size, out_size)
+        generate_weights::<f64, DoubleDouble>(function, minification, in_size, out_size)
     }
 }
 
@@ -102,10 +110,11 @@ use core::f16;
 impl WeightsGenerator<f32> for f16 {
     fn make_weights(
         function: ResamplingFunction,
+        minification: Option<MinificationKernel>,
         in_size: usize,
         out_size: usize,
     ) -> Result<FilterWeights<f32>, PicScaleError> {
-        generate_weights::<f32, f64>(function, in_size, out_size)
+        generate_weights::<f32, f64>(function, minification, in_size, out_size)
     }
 }
 
@@ -125,6 +134,7 @@ fn generate_weights<
         + PartialEq,
 >(
     function: ResamplingFunction,
+    minification: Option<MinificationKernel>,
     in_size: usize,
     out_size: usize,
 ) -> Result<FilterWeights<T>, PicScaleError>
@@ -148,14 +158,20 @@ where
         + Sinc
         + BesselI0
         + MulAdd<Output = T>
-        + AsPrimitive<W>,
+        + AsPrimitive<W>
+        + AsPrimitive<f32>,
     f32: AsPrimitive<T> + AsPrimitive<W>,
     f64: AsPrimitive<T>,
     i64: AsPrimitive<T>,
     i32: AsPrimitive<T>,
     usize: AsPrimitive<T>,
 {
-    let resampling_filter = function.get_resampling_filter();
+    // The caller's kernel replaces the function only on an axis that minifies.
+    let minification = minification.filter(|_| in_size > out_size);
+    let resampling_filter = match minification {
+        Some(custom) => ResamplingFilter::new_minification(bilinear, custom.support),
+        None => function.get_resampling_filter(),
+    };
     let scale = in_size.as_() / out_size.as_();
     let is_resizable_kernel = resampling_filter.is_resizable_kernel;
     let filter_scale_cutoff = match is_resizable_kernel {
@@ -231,7 +247,13 @@ where
                     weight = window * resampling_function(x_kernel_scaled);
                 } else {
                     let dx = dx.abs();
-                    weight = resampling_function(dx * filter_scale);
+                    weight = match minification {
+                        Some(custom) => {
+                            let distance: f32 = (dx * filter_scale).as_();
+                            (custom.kernel)(distance).as_()
+                        }
+                        None => resampling_function(dx * filter_scale),
+                    };
                 }
                 weights_sum += weight.as_();
                 *filter = weight;
@@ -370,5 +392,80 @@ where
             filter_radius.as_(),
             bounds,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::lanczos::lanczos2;
+
+    fn weights(
+        minification: Option<MinificationKernel>,
+        in_size: usize,
+        out_size: usize,
+    ) -> FilterWeights<f32> {
+        <f32 as WeightsGenerator<f32>>::make_weights(
+            ResamplingFunction::Lanczos2,
+            minification,
+            in_size,
+            out_size,
+        )
+        .unwrap()
+    }
+
+    /// A minification kernel equal to the function's own kernel gives the
+    /// function's weights.
+    #[test]
+    fn minification_kernel_of_the_function_gives_the_same_weights() {
+        let same = MinificationKernel {
+            kernel: lanczos2::<f32>,
+            support: 2.0,
+        };
+        let expected = weights(None, 600, 298);
+        let actual = weights(Some(same), 600, 298);
+        assert_eq!(expected.kernel_size, actual.kernel_size);
+        assert_eq!(expected.bounds, actual.bounds);
+        assert_eq!(expected.weights, actual.weights);
+    }
+
+    /// The kernel sets the tap count on an axis that minifies, and each
+    /// destination pixel's weights sum to one.
+    #[test]
+    fn minification_kernel_sets_the_support() {
+        fn box_kernel(x: f32) -> f32 {
+            if x < 5.0 { 1.0 } else { 0.0 }
+        }
+        let wide = MinificationKernel {
+            kernel: box_kernel,
+            support: 5.0,
+        };
+        let actual = weights(Some(wide), 600, 300);
+        assert_eq!(actual.kernel_size, 20);
+        actual
+            .weights
+            .chunks_exact(actual.kernel_size)
+            .for_each(|taps| {
+                let sum: f32 = taps.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-5, "{sum}");
+            });
+    }
+
+    /// An axis that magnifies or keeps its size ignores the kernel.
+    #[test]
+    fn minification_kernel_is_ignored_without_minification() {
+        fn zero(_: f32) -> f32 {
+            0.0
+        }
+        let unused = MinificationKernel {
+            kernel: zero,
+            support: 9.0,
+        };
+        for out_size in [298, 600] {
+            let expected = weights(None, 298, out_size);
+            let actual = weights(Some(unused), 298, out_size);
+            assert_eq!(expected.kernel_size, actual.kernel_size);
+            assert_eq!(expected.weights, actual.weights);
+        }
     }
 }

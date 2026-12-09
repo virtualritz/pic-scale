@@ -99,6 +99,7 @@ impl DefaultPlanner {
             workload_strategy: scaler.workload_strategy,
             multi_step_upscaling: false,
             supersampling: false,
+            minification_kernel: None,
         };
 
         let pre_plan =
