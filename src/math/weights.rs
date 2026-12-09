@@ -188,8 +188,24 @@ where
     if !is_area {
         let window_func = resampling_filter.window;
         let base_size: usize = (filter_base_size * filter_scale_cutoff).round().as_();
-        let kernel_size = base_size;
-        let filter_radius = base_size.as_() / 2.as_();
+        // A minification kernel gets its exact window: every source pixel
+        // whose centre lies within the half-width, in source pixels, of the
+        // destination pixel's centre. That is at most `floor(2 r) + 1` taps.
+        let exact_radius: Option<T> = minification.map(|custom| {
+            let support: T = custom.support.as_();
+            support * filter_scale_cutoff
+        });
+        let kernel_size = match exact_radius {
+            Some(radius) => {
+                let taps: usize = (radius + radius).floor().as_();
+                taps + 1
+            }
+            None => base_size,
+        };
+        let filter_radius = match exact_radius {
+            Some(radius) => radius,
+            None => base_size.as_() / 2.as_(),
+        };
         let ones_t: T = 1f32.as_();
         let filter_scale = ones_t / filter_scale_cutoff;
         let mut weights: Vec<T> = try_vec![T::default(); kernel_size * out_size];
@@ -211,14 +227,30 @@ where
             let mut weights_sum: W = 0f32.as_();
             let mut local_filter_iteration = 0usize;
 
-            let start: usize = (center_x - filter_radius).floor().max(0f32.as_()).as_();
-            let end: usize = (center_x + filter_radius)
-                .ceil()
-                .min(start.as_() + kernel_size.as_())
-                .min(in_size.as_())
-                .as_();
-
             let center = center_x - 0.5.as_();
+
+            let (start, end): (usize, usize) = match exact_radius {
+                // Tap `k` has its centre at `k + 0.5`, so its distance from
+                // the destination pixel's centre is `k - center`.
+                Some(radius) => {
+                    let start: usize = (center - radius).ceil().max(0f32.as_()).as_();
+                    let last: T = (center + radius).floor() + 1f32.as_();
+                    let end: usize = last
+                        .min(start.as_() + kernel_size.as_())
+                        .min(in_size.as_())
+                        .as_();
+                    (start, end)
+                }
+                None => {
+                    let start: usize = (center_x - filter_radius).floor().max(0f32.as_()).as_();
+                    let end: usize = (center_x + filter_radius)
+                        .ceil()
+                        .min(start.as_() + kernel_size.as_())
+                        .min(in_size.as_())
+                        .as_();
+                    (start, end)
+                }
+            };
 
             for (k, filter) in (start..end).zip(local_filters.iter_mut()) {
                 let dx = k.as_() - center;
@@ -414,19 +446,44 @@ mod tests {
         .unwrap()
     }
 
-    /// A minification kernel equal to the function's own kernel gives the
-    /// function's weights.
+    /// The weights of a minification kernel are the kernel at the distance,
+    /// in destination pixels, of every source pixel centre within the
+    /// half-width, divided by their sum.
     #[test]
-    fn minification_kernel_of_the_function_gives_the_same_weights() {
-        let same = MinificationKernel {
+    fn minification_kernel_weights_cover_the_whole_support() {
+        let kernel = MinificationKernel {
             kernel: lanczos2::<f32>,
             support: 2.0,
         };
-        let expected = weights(None, 600, 298);
-        let actual = weights(Some(same), 600, 298);
-        assert_eq!(expected.kernel_size, actual.kernel_size);
-        assert_eq!(expected.bounds, actual.bounds);
-        assert_eq!(expected.weights, actual.weights);
+        let (in_size, out_size) = (211usize, 89usize);
+        let scale = in_size as f64 / out_size as f64;
+        let actual = weights(Some(kernel), in_size, out_size);
+        for (index, (bound, taps)) in actual
+            .bounds
+            .iter()
+            .zip(actual.weights.chunks_exact(actual.kernel_size))
+            .enumerate()
+        {
+            let center = (index as f64 + 0.5) * scale;
+            let expected: Vec<(usize, f64)> = (0..in_size)
+                .map(|tap| (tap, (tap as f64 + 0.5 - center) / scale))
+                .filter(|&(_, distance)| distance.abs() < 2.0)
+                .map(|(tap, distance)| (tap, lanczos2::<f64>(distance.abs())))
+                .collect();
+            let sum: f64 = expected.iter().map(|&(_, weight)| weight).sum();
+            for &(tap, weight) in &expected {
+                // A tap at the rim may fall out in `f32`: its weight is zero.
+                let got = tap
+                    .checked_sub(bound.start)
+                    .filter(|&offset| offset < bound.size)
+                    .map_or(0.0, |offset| f64::from(taps[offset]));
+                assert!(
+                    (got - weight / sum).abs() < 1e-5,
+                    "destination {index}, tap {tap}: {got} for {}",
+                    weight / sum
+                );
+            }
+        }
     }
 
     /// The kernel sets the tap count on an axis that minifies, and each
@@ -441,7 +498,7 @@ mod tests {
             support: 5.0,
         };
         let actual = weights(Some(wide), 600, 300);
-        assert_eq!(actual.kernel_size, 20);
+        assert_eq!(actual.kernel_size, 21);
         actual
             .weights
             .chunks_exact(actual.kernel_size)
